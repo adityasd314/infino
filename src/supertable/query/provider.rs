@@ -3073,6 +3073,10 @@ impl TableProvider for SupertableProvider {
         };
         #[cfg(test)]
         walk_probe::scan_handed(&self.manifest.superfiles, top_k_rows.as_ref());
+        // Rows the walk answered hold every filter: it checked each one on them (`walked_rows`
+        // is handed all of them), so no conjunct is checked on them again.
+        let walked =
+            top_k_rows.is_some() && self.top_k.as_ref().is_some_and(|hint| hint.walk.is_some());
         let survivor_entries = match &top_k_rows {
             Some(rows) => survivor_entries
                 .into_iter()
@@ -3440,7 +3444,7 @@ impl TableProvider for SupertableProvider {
                         // within the gate is checked against its text instead
                         // of the dictionary (see `exact_rows`).
                         let candidates = match exact_check {
-                            Some(check) => {
+                            Some(check) if !walked => {
                                 let _slot = exact_slots.acquire().await.map_err(|e| {
                                     DataFusionError::Internal(format!("exact rows slot: {e}"))
                                 })?;
@@ -3471,7 +3475,7 @@ impl TableProvider for SupertableProvider {
                                     None => rows,
                                 })
                             }
-                            None => candidates,
+                            _ => candidates,
                         };
 
                         Ok::<SuperfileScan, DataFusionError>(SuperfileScan {
