@@ -671,6 +671,24 @@ fn presence_leaf(
     }
 }
 
+/// The prune leaf a ranked search starts with. Musts prune hardest: every
+/// match contains all of them (a phrase's member terms included, since a
+/// phrase match requires every member), so a superfile lacking any is
+/// skipped whatever the mode. A query with no must prunes on its shoulds
+/// under `mode`. Negated atoms never prune, and shoulds never prune once a
+/// must exists, since they only affect scores.
+fn ranked_presence_leaf(
+    column: &str,
+    (musts, must_phrases): (&[String], &[Phrase<String>]),
+    (shoulds, should_phrases): (&[String], &[Phrase<String>]),
+    mode: BoolMode,
+) -> PruneLeaf {
+    match !musts.is_empty() || !must_phrases.is_empty() {
+        true => presence_leaf(column, musts, must_phrases, BoolMode::And),
+        false => presence_leaf(column, shoulds, should_phrases, mode),
+    }
+}
+
 /// An unranked query's negated atoms (docs containing any are
 /// excluded).
 #[derive(Default)]
@@ -1452,10 +1470,12 @@ impl SupertableReader {
         // the union: a doc matching the phrase contains each member).
         // Negated atoms never prune, and shoulds never prune once a
         // must exists, since they only affect scores.
-        let prune_leaf = match has_musts {
-            true => presence_leaf(&column_owned, &musts, &must_phrases, BoolMode::And),
-            false => presence_leaf(&column_owned, &shoulds, &should_phrases, mode),
-        };
+        let prune_leaf = ranked_presence_leaf(
+            &column_owned,
+            (&musts, &must_phrases),
+            (&shoulds, &should_phrases),
+            mode,
+        );
         let kept = self.select_scored(column, &prune_leaf, scope).await?;
         self.bm25_search_clauses(
             column,
@@ -1476,6 +1496,49 @@ impl SupertableReader {
             exact_count,
         )
         .await
+    }
+
+    /// Whether `query` may match a row of `column` within `scope`: whether
+    /// any superfile survives the term prune a ranked search of it starts
+    /// with. `false` is certain, no superfile the scope admits can hold the
+    /// terms a match needs; `true` may still find no row. A query with no
+    /// positive clause, or a column with no full-text index, answers `true`,
+    /// so the search itself reports it.
+    pub(crate) async fn may_match(
+        &self,
+        column: &str,
+        query: &str,
+        mode: BoolMode,
+        scope: Option<&RankScope>,
+    ) -> Result<bool, QueryError> {
+        let Some(tokenizer) = self.manifest().try_fts_tokenizer_for(column) else {
+            return Ok(true);
+        };
+        let clauses = tokenizer.parse(query).into_clauses(mode);
+        let owned = |terms: Vec<Cow<'_, str>>| -> Vec<String> {
+            terms.into_iter().map(Cow::into_owned).collect()
+        };
+        let owned_phrases = |phrases: Vec<Phrase<Cow<'_, str>>>| -> Vec<Phrase<String>> {
+            phrases.iter().map(|p| p.map(|t| t.to_string())).collect()
+        };
+        let musts = owned(clauses.musts);
+        let shoulds = owned(clauses.shoulds);
+        let must_phrases = owned_phrases(clauses.must_phrases);
+        let should_phrases = owned_phrases(clauses.should_phrases);
+        if musts.is_empty()
+            && must_phrases.is_empty()
+            && shoulds.is_empty()
+            && should_phrases.is_empty()
+        {
+            return Ok(true);
+        }
+        let leaf = ranked_presence_leaf(
+            column,
+            (&musts, &must_phrases),
+            (&shoulds, &should_phrases),
+            mode,
+        );
+        Ok(!self.select_scored(column, &leaf, scope).await?.is_empty())
     }
 
     /// The superfiles `leaf` keeps for `column`. A pushed-down `WHERE`
