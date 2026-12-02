@@ -94,6 +94,13 @@ pub(crate) const BLOCK_VALUES: usize = 1024;
 /// rows, a `u32` row), 48 MiB, whatever the superfile's size.
 const RUN_ENTRIES: usize = 3 << 19;
 
+/// Row ids of the span a dense set covers per row a range holds, at most:
+/// a range holding at least one row in this many is collected into a bitset
+/// of the span (one bit per row id) instead of sorted. Setting a bit is a
+/// store where a sort is a log factor per row, and at this density the
+/// bitset is at most twice the bytes of the row ids it replaces.
+const DENSE_SPAN_PER_ROW: usize = 64;
+
 /// Narrowest row id a block packs. A one-row superfile needs no bits for
 /// its row, and a block of one value needs none for its key, so without a
 /// floor such a block would take no bytes: it would start where the next
@@ -929,8 +936,19 @@ impl RangeColumn<'_> {
                 .ok_or("range index: the fetched span is short")?;
             self.for_each_in_block(b, bytes, lo, hi, |row| rows.push(row))?;
         }
-        rows.sort_unstable();
-        RoaringBitmap::from_sorted_iter(rows).map_err(|e| format!("range index: {e}"))
+        row_set(rows)
+    }
+
+    /// Whether every value of the column lies in `lo..=hi`: its first
+    /// block starts at or past `lo` and its last ends at or before `hi`.
+    /// False for a column with no value.
+    pub(crate) fn holds_only(&self, lo: u64, hi: u64) -> bool {
+        let all = self.blocks();
+        if all.is_empty() {
+            return false;
+        }
+        let blocks = &self.directory.blocks;
+        lo <= blocks[all.start].first_key && blocks[all.end - 1].last_key <= hi
     }
 
     /// Every `(key, row)` of block `b` (its `bytes`) whose key lies in
@@ -1015,6 +1033,24 @@ impl RangeColumn<'_> {
     }
 }
 
+/// `rows` (distinct row ids, in any order) as a set. Dense ones go through a
+/// bitset of their span ([`DENSE_SPAN_PER_ROW`]); sparse ones are sorted.
+fn row_set(mut rows: Vec<u32>) -> Result<RoaringBitmap, String> {
+    let Some(&max) = rows.iter().max() else {
+        return Ok(RoaringBitmap::new());
+    };
+    let span = max as usize + 1;
+    if span > rows.len().saturating_mul(DENSE_SPAN_PER_ROW) {
+        rows.sort_unstable();
+        return RoaringBitmap::from_sorted_iter(rows).map_err(|e| format!("range index: {e}"));
+    }
+    let mut bits = vec![0u8; span.div_ceil(u8::BITS as usize)];
+    for row in rows {
+        bits[row as usize / u8::BITS as usize] |= 1 << (row % u8::BITS);
+    }
+    Ok(RoaringBitmap::from_lsb0_bytes(0, &bits))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1043,6 +1079,15 @@ mod tests {
     const FIRST_BATCH_ROWS: usize = 1000;
     /// Every this-many rows the fixture's `price` is null.
     const NULL_EVERY: usize = 13;
+    /// Distinct values of the fixture's `qty`, which no row leaves null.
+    const QTY_SPAN: usize = 200;
+    /// The fixture's smallest `qty`.
+    const QTY_OFFSET: i32 = -100;
+    /// Rows of the dense set a row set is built from: every row of a span.
+    const DENSE_SET_ROWS: u32 = 10_000;
+    /// Steps through the dense set's rows out of order: prime, so a
+    /// multiple of it modulo the span visits every row once.
+    const DENSE_SET_STRIDE: u32 = 7919;
 
     /// Read a built region back whole.
     fn whole(out: RangeRegionOutput<BufReader<File>>) -> Vec<u8> {
@@ -1263,6 +1308,20 @@ mod tests {
     }
 
     #[test]
+    fn a_row_set_is_the_same_built_dense_or_sparse() {
+        // Every row of a span, out of order, goes through the bitset; a few
+        // rows far apart are sorted; no row is the empty set.
+        let dense: Vec<u32> = (0..DENSE_SET_ROWS)
+            .map(|i| i * DENSE_SET_STRIDE % DENSE_SET_ROWS)
+            .collect();
+        let sparse = vec![u32::MAX - 1, 3, DENSE_SET_ROWS, 12];
+        for rows in [dense, sparse, Vec::new()] {
+            let want: RoaringBitmap = rows.iter().copied().collect();
+            assert_eq!(row_set(rows).expect("set"), want);
+        }
+    }
+
+    #[test]
     fn spilled_runs_merge_into_one_sorted_order() {
         let scratch = tempfile::tempdir().expect("scratch");
         let mut sorter = RunSorter::default();
@@ -1375,7 +1434,7 @@ mod tests {
             .map(|i| (i % NULL_EVERY != 0).then(|| ((i * 7919) % 1000) as f64 / 4.0 - 50.0))
             .collect();
         let qty = (0..SUPERFILE_ROWS)
-            .map(|i| ((i * 31) % 200) as i32 - 100)
+            .map(|i| ((i * 31) % QTY_SPAN) as i32 + QTY_OFFSET)
             .collect();
         (price, qty)
     }
@@ -1463,6 +1522,21 @@ mod tests {
             oracle(&qty, |v: i32| (-3..=3).contains(&v)),
             "{what}: qty"
         );
+        // Every row holds a qty, and the range holds every qty: the whole
+        // superfile, answered without reading a block.
+        let (qty_min, qty_max) = (QTY_OFFSET, QTY_SPAN as i32 + QTY_OFFSET - 1);
+        let rows = reader
+            .range_rows(
+                id("qty"),
+                &DataType::Int32,
+                signed_key(i64::from(qty_min)),
+                signed_key(i64::from(qty_max)),
+                None,
+            )
+            .await
+            .expect("rows")
+            .expect("qty is indexed");
+        assert_eq!(rows, oracle(&qty, |_| true), "{what}: every qty");
         // A column the region does not hold, or one keyed another way, is
         // left to a scan.
         for (column, data_type) in [("title", DataType::LargeUtf8), ("price", DataType::Int64)] {

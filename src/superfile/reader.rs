@@ -1993,6 +1993,15 @@ impl SuperfileReader {
             return Ok(None);
         };
         let span = match directory.column(field_id) {
+            // Every row holds a value and every value is in the range: the
+            // range is the whole superfile, and no block need be read.
+            Some(c) if c.n_values() == self.n_docs() && c.holds_only(lo, hi) => {
+                let n_docs = u32::try_from(self.n_docs())
+                    .map_err(|_| ReadError::Malformed("range index: rows past u32".into()))?;
+                let mut all = RoaringBitmap::new();
+                all.insert_range(0..n_docs);
+                return Ok(Some(all));
+            }
             Some(c) => c.span_of(c.blocks_in(lo, hi)),
             None => return Ok(None),
         };
