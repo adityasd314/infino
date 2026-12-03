@@ -26,9 +26,9 @@ use std::{
     collections::HashMap,
     fmt, io,
     ops::{Deref, Range},
-    str,
+    ptr, str,
     sync::{
-        Arc, OnceLock, PoisonError, RwLock,
+        Arc, Mutex, OnceLock, PoisonError, RwLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -274,6 +274,19 @@ pub struct SuperfileReader {
     /// What a table scan reads off this file's footer on every statement, worked out by the first
     /// scan that asks ([`Self::scan_shape`]) and kept while the reader stays cached.
     scan_shape: OnceLock<Arc<ScanShape>>,
+    /// The footer weighed last and its `memory_size()`
+    /// ([`Self::held_bytes`]). A parsed footer never changes, and walking
+    /// one costs as much as its row groups and page indexes hold, which a
+    /// cache that weighs this reader each time it hands it out would pay
+    /// on every statement for every file. The footer is held weakly, so a
+    /// footer swapped out is freed as before, and its address is never
+    /// taken by a later one while this entry names it.
+    footer_bytes: Mutex<Option<(Weak<ParquetMetaData>, usize)>>,
+    /// The scan footer's `memory_size()`, taken the first time it is
+    /// weighed: it is set once ([`Self::scan_footer`]) and never changes.
+    scan_footer_bytes: OnceLock<usize>,
+    /// The Arrow schema's heap bytes, taken once: it is fixed at open.
+    schema_bytes: OnceLock<usize>,
     /// Whether a cache has counted what this reader keeps decoded ([`Self::first_heap_count`]).
     heap_counted: AtomicBool,
     /// Whether a cache has counted the scan footer this reader keeps
@@ -1013,6 +1026,9 @@ impl SuperfileReader {
             page_index_loaded: OnceCell::new(),
             scan_footer: OnceLock::new(),
             scan_shape: OnceLock::new(),
+            footer_bytes: Mutex::new(None),
+            scan_footer_bytes: OnceLock::new(),
+            schema_bytes: OnceLock::new(),
             heap_counted: AtomicBool::new(false),
             scan_footer_heap_counted: AtomicBool::new(false),
             source: Some(source),
@@ -1164,6 +1180,9 @@ impl SuperfileReader {
             page_index_loaded: OnceCell::new(),
             scan_footer: OnceLock::new(),
             scan_shape: OnceLock::new(),
+            footer_bytes: Mutex::new(None),
+            scan_footer_bytes: OnceLock::new(),
+            schema_bytes: OnceLock::new(),
             heap_counted: AtomicBool::new(false),
             scan_footer_heap_counted: AtomicBool::new(false),
             source: None,
@@ -1215,7 +1234,9 @@ impl SuperfileReader {
             .scan_footer
             .get()
             .filter(|scan| !Arc::ptr_eq(*scan, parquet))
-            .map_or(0, |scan| scan.memory_size());
+            .map_or(0, |scan| {
+                *self.scan_footer_bytes.get_or_init(|| scan.memory_size())
+            });
         let scored = self
             .scored_fts
             .read()
@@ -1235,8 +1256,10 @@ impl SuperfileReader {
             vec.held_buffers(&mut buffers);
             vec.held_tables(&mut tables);
         }
-        parquet.memory_size()
-            + schema_heap_bytes(&self.schema)
+        self.footer_bytes(parquet)
+            + *self
+                .schema_bytes
+                .get_or_init(|| schema_heap_bytes(&self.schema))
             + scan
             + scored
             + held_buffer_bytes(&mut buffers)
@@ -1247,6 +1270,23 @@ impl SuperfileReader {
                 .range_directory
                 .get()
                 .map_or(0, |directory| directory.held_bytes())
+    }
+
+    /// `parquet`'s `memory_size()`, walked only when `parquet` is not the
+    /// footer weighed last (the `footer_bytes` field).
+    fn footer_bytes(&self, parquet: &Arc<ParquetMetaData>) -> usize {
+        let mut weighed = self
+            .footer_bytes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((footer, bytes)) = weighed.as_ref()
+            && ptr::eq(footer.as_ptr(), Arc::as_ptr(parquet))
+        {
+            return *bytes;
+        }
+        let bytes = parquet.memory_size();
+        *weighed = Some((Arc::downgrade(parquet), bytes));
+        bytes
     }
 
     /// Call `listener` after each read that loads something this reader
