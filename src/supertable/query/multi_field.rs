@@ -736,7 +736,9 @@ impl SupertableReader {
             let hits = select_top_k_stable(self, vec![hits], k, &id_mins(&entries)).await?;
             return Ok(Some((hits, work)));
         }
-        let mut want = k;
+        // The k-th row is always above the floor, so a read of k rows always reads again: the
+        // first read already looks past it.
+        let mut want = k.saturating_mul(OVER_FETCH_GROWTH).min(total);
         let hits = loop {
             let hits = self
                 .bm25_search_scoped_async(&one.column, &one.text, want, query.opts(), rank_scope)
