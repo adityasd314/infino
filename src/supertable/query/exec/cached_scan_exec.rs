@@ -128,7 +128,7 @@ use datafusion::{
 use futures::{StreamExt, TryStreamExt, future, stream};
 use parquet::{
     arrow::{arrow_reader::statistics::StatisticsConverter, parquet_to_arrow_schema},
-    file::metadata::{ParquetMetaData, RowGroupMetaData},
+    file::metadata::{ColumnChunkMetaData, ParquetMetaData, RowGroupMetaData},
 };
 use roaring::RoaringBitmap;
 use tokio::{
@@ -146,7 +146,7 @@ use crate::{
         query::{
             column_cache::{ColumnKey, DecodedColumnCache, RowGroupKey},
             exec::common::{hit_output_schema, read_file_row_group, take_file_columns},
-            read_ahead::{file_pruning, file_schema, pruning_for, statistics_pruned},
+            read_ahead::{coerced_file_schema, pruning_for, statistics_pruned},
             schema_adapter::TableExprAdapterFactory,
         },
         schema::{FieldId, cast::CAST_OPTIONS},
@@ -228,18 +228,52 @@ pub(crate) struct RowGroupFilter {
 }
 
 impl RowGroupFilter {
-    /// Which of `file`'s row groups the statistics leave to read; `None`
-    /// when the `WHERE` doesn't map onto the file, and every row group is
-    /// read.
-    fn plan(&self, file: &CachedFile) -> Option<ParquetAccessPlan> {
-        let pruning = file_pruning(&self.predicate, &self.adapter, &self.table, &file.footer)?;
+    /// The `WHERE` mapped onto files whose own Arrow schema is
+    /// `file_schema`, with the schema it was mapped onto; `None` when it
+    /// doesn't map, and nothing is pruned.
+    fn pruning(&self, file_schema: &SchemaRef) -> Option<FilePruning> {
+        let schema = coerced_file_schema(&self.table, file_schema);
+        let pruning = pruning_for(&self.predicate, &self.adapter, &self.table, &schema)?;
+        Some(Arc::new((pruning, schema)))
+    }
+
+    /// Which of `file`'s row groups the statistics of `pruning` (the
+    /// [`Self::pruning`] for its schema) leave to read.
+    fn plan(file: &CachedFile, pruning: &FilePruning) -> ParquetAccessPlan {
         let all = ParquetAccessPlan::new_all(file.row_counts.len());
-        Some(statistics_pruned(
-            all,
-            &file.footer,
-            &pruning,
-            &file.uri.0.to_string(),
-        ))
+        statistics_pruned(all, &file.footer, pruning, &file.uri.0.to_string())
+    }
+}
+
+/// A `WHERE` mapped onto one file schema ([`RowGroupFilter::pruning`]): the
+/// pruning and the schema it reads the statistics through.
+type FilePruning = Arc<(PruningPredicate, SchemaRef)>;
+
+/// The [`RowGroupFilter::pruning`] of each file schema a scan has met, by
+/// the fields of the files' own Arrow schemas. Mapping the `WHERE` onto a
+/// schema and building its pruning walks every column, and a table's files
+/// mostly share their fields, so a scan over many files builds it once per
+/// set of fields, not once per file. Only the fields are compared: a
+/// superfile's schema metadata carries its own footer values, which differ
+/// from file to file, and neither the mapping nor the pruning reads it.
+#[derive(Default)]
+struct PruningsBySchema {
+    built: Vec<(SchemaRef, Option<FilePruning>)>,
+}
+
+impl PruningsBySchema {
+    /// The pruning for a file whose own schema is `file_schema`.
+    fn get(&mut self, filter: &RowGroupFilter, file_schema: &SchemaRef) -> Option<FilePruning> {
+        if let Some((_, pruning)) = self
+            .built
+            .iter()
+            .find(|(schema, _)| schema.fields() == file_schema.fields())
+        {
+            return pruning.clone();
+        }
+        let pruning = filter.pruning(file_schema);
+        self.built.push((Arc::clone(file_schema), pruning.clone()));
+        pruning
     }
 }
 
@@ -865,9 +899,9 @@ impl LiveFilters {
 /// What [`RowGroupGate`] holds for one file: its schema, read once, and for
 /// each filter the generation its pruning was built at and the pruning.
 struct FileGate {
-    /// The file's schema its statistics are read by ([`file_schema`]); `None`
-    /// when it doesn't parse, and nothing on the file is pruned.
-    schema: Option<SchemaRef>,
+    /// The file's schema its statistics are read by: its reader's own,
+    /// coerced to the table's types ([`coerced_file_schema`]).
+    schema: SchemaRef,
     /// Each filter's generation when its pruning was built, and the pruning:
     /// `None` for a filter that rules nothing out yet (a top-k's before its
     /// first `k` rows) or doesn't map onto the file.
@@ -905,13 +939,10 @@ impl RowGroupGate {
         let table: &SchemaRef = table;
         let file = &unit.file;
         let gate = built.entry(file.uri).or_insert_with(|| FileGate {
-            schema: file_schema(table, &file.footer),
+            schema: coerced_file_schema(table, file.reader.schema()),
             filters: live.filters.iter().map(|_| (None, None)).collect(),
         });
-        let Some(schema) = &gate.schema else {
-            // The file's schema didn't parse; nothing on it is pruned.
-            return false;
-        };
+        let schema = &gate.schema;
         live.filters
             .iter()
             .zip(gate.filters.iter_mut())
@@ -1037,8 +1068,12 @@ impl CachedScanExec {
         let mut pruned = 0;
         // Units kept only because a scan read some of their rows before.
         let mut promoted = Vec::new();
+        let mut prunings = PruningsBySchema::default();
         for file in files.into_iter().map(Arc::new) {
-            let plan = filter.as_ref().and_then(|filter| filter.plan(&file));
+            let plan = filter.as_ref().and_then(|filter| {
+                let pruning = prunings.get(filter, file.reader.schema())?;
+                Some(RowGroupFilter::plan(&file, &pruning))
+            });
             let mut first = 0u32;
             for (row_group, &n) in file.row_counts.iter().enumerate() {
                 let rows = first..first + n;
@@ -1192,6 +1227,10 @@ fn decoded_bytes<'a>(
     schema: &Schema,
     dictionaries: &HashMap<SuperfileUri, Arc<[bool]>>,
 ) -> usize {
+    // Where each column's first part sits among a file's column chunks: the
+    // same in every row group, so found once per file rather than once per
+    // row group, which on a table of many row groups was most of the cost.
+    let mut chunk_indexes: HashMap<SuperfileUri, Vec<Option<usize>>> = HashMap::new();
     units
         .map(|unit| {
             let dictionary = dictionaries.get(&unit.file.uri);
@@ -1199,20 +1238,21 @@ fn decoded_bytes<'a>(
             let Some(row_group) = meta.row_groups().get(unit.row_group) else {
                 return 0;
             };
+            let chunks = chunk_indexes
+                .entry(unit.file.uri)
+                .or_insert_with(|| first_chunks(schema, row_group.columns()));
             let rows = usize::try_from(row_group.num_rows()).unwrap_or(0);
             schema
                 .fields()
                 .iter()
                 .enumerate()
                 .map(|(i, field)| {
-                    let Some(chunk) = row_group.columns().iter().find(|chunk| {
-                        chunk
-                            .column_descr()
-                            .path()
-                            .parts()
-                            .first()
-                            .is_some_and(|root| root == field.name())
-                    }) else {
+                    let Some(chunk) = chunks
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .and_then(|at| row_group.columns().get(at))
+                    else {
                         return 0;
                     };
                     if dictionary.is_some_and(|kept| kept[i]) {
@@ -1241,6 +1281,26 @@ fn decoded_bytes<'a>(
                 .sum::<usize>()
         })
         .sum()
+}
+
+/// For each of `schema`'s columns, the position among `chunks` (one row
+/// group's column chunks) of the first whose column path starts with the
+/// column's name; `None` for a column the file doesn't hold by that name.
+fn first_chunks(schema: &Schema, chunks: &[ColumnChunkMetaData]) -> Vec<Option<usize>> {
+    schema
+        .fields()
+        .iter()
+        .map(|field| {
+            chunks.iter().position(|chunk| {
+                chunk
+                    .column_descr()
+                    .path()
+                    .parts()
+                    .first()
+                    .is_some_and(|root| root == field.name())
+            })
+        })
+        .collect()
 }
 
 /// For each file `units` read, which of `schema`'s columns the cache keeps as

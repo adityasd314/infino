@@ -1195,7 +1195,15 @@ pub(crate) fn file_schema(table: &SchemaRef, meta: &ParquetMetaData) -> Option<S
     let file_schema = Arc::new(
         parquet_to_arrow_schema(file_meta.schema_descr(), file_meta.key_value_metadata()).ok()?,
     );
-    Some(apply_file_schema_type_coercions(table, &file_schema).map_or(file_schema, Arc::new))
+    Some(coerced_file_schema(table, &file_schema))
+}
+
+/// [`file_schema`] from the file's own Arrow schema, already parsed: what a
+/// superfile's reader holds ([`SuperfileReader::schema`]), parsed from the
+/// same footer at open, so a scan that has the reader skips the parse.
+pub(crate) fn coerced_file_schema(table: &SchemaRef, file_schema: &SchemaRef) -> SchemaRef {
+    apply_file_schema_type_coercions(table, file_schema)
+        .map_or_else(|| Arc::clone(file_schema), Arc::new)
 }
 
 /// The row-group pruning of a scan filtered by `predicate`, written against
