@@ -28,6 +28,21 @@ const HLL_ALPHA: f64 = 0.7213 / (1.0 + 1.079 / (HLL_REGISTERS as f64));
 /// Small-range correction threshold: below `2.5 m` the raw estimator
 /// is biased and linear counting over empty registers is used.
 const SMALL_RANGE_FACTOR: f64 = 2.5;
+/// Ranks a register can hold: 0 (empty) up to `HASH_BITS - HLL_P + 1`.
+const RANKS: usize = (HASH_BITS - HLL_P + 2) as usize;
+/// `2^-rank` for every rank a register can hold, each exact (halving a
+/// power of two is exact), so [`HllSketch::estimate`] sums the same values
+/// `powi` gives without a call per register: a planner estimates the
+/// sketch of every file it reads on every statement.
+const INVERSE_POWERS: [f64; RANKS] = {
+    let mut table = [1.0; RANKS];
+    let mut rank = 1;
+    while rank < RANKS {
+        table[rank] = table[rank - 1] / 2.0;
+        rank += 1;
+    }
+    table
+};
 
 /// A fixed-size HyperLogLog sketch.
 #[derive(Clone, PartialEq, Eq)]
@@ -76,13 +91,18 @@ impl HllSketch {
     /// linear-counting correction).
     pub fn estimate(&self) -> f64 {
         let m = HLL_REGISTERS as f64;
-        // Harmonic-mean term per register: 2^-rank. `powi` avoids the
-        // `1 << rank` integer-shift overflow (rank reaches MAX_RANK,
-        // far past a u32/u64 shift's valid range).
+        // Harmonic-mean term per register: 2^-rank, from the table (a
+        // shift `1 << rank` would overflow: rank reaches past a u32/u64
+        // shift's valid range). A rank past the table, which no insert
+        // makes but a foreign sketch's bytes could hold, falls back to
+        // `powi`.
         let sum: f64 = self
             .registers
             .iter()
-            .map(|&r| 2.0_f64.powi(-i32::from(r)))
+            .map(|&r| match INVERSE_POWERS.get(usize::from(r)) {
+                Some(&inverse) => inverse,
+                None => 2.0_f64.powi(-i32::from(r)),
+            })
             .sum();
         let raw = HLL_ALPHA * m * m / sum;
         if raw <= SMALL_RANGE_FACTOR * m {
@@ -125,6 +145,20 @@ mod tests {
     use xxhash_rust::xxh3::xxh3_64;
 
     use super::*;
+
+    /// Every rank the table holds is the `powi` value, bit for bit, so
+    /// estimates are unchanged.
+    #[test]
+    fn inverse_powers_match_powi() {
+        for (rank, &inverse) in INVERSE_POWERS.iter().enumerate() {
+            let rank = i32::try_from(rank).expect("rank fits i32");
+            assert_eq!(
+                inverse.to_bits(),
+                2.0_f64.powi(-rank).to_bits(),
+                "rank {rank}"
+            );
+        }
+    }
 
     /// Distinct values inserted by the accuracy test.
     const TEST_DISTINCT: usize = 50_000;
