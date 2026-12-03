@@ -78,7 +78,7 @@ use crate::{
         query::{
             SuperfileHit,
             candidate::{CandidatePlan, CandidateScope, RankScope},
-            exec::common::resolve_hits_named,
+            exec::common::{fill_ceiling, resolve_hits_named},
             fts::select_top_k_stable,
             widening::OVER_FETCH_GROWTH,
         },
@@ -499,15 +499,12 @@ impl SupertableReader {
         let rank_scope = scope.cloned().map(RankScope::from);
         if let Some(one) = self.one_column(query, rank_scope.as_ref()).await? {
             // One search ranks the query exactly: no candidate to combine.
-            let mut hits = self
-                .bm25_search_scoped_async(&one.column, &one.text, k, opts, rank_scope.as_ref())
-                .await?;
-            for hit in &mut hits {
-                hit.score *= one.weight;
+            if let Some(answer) = self
+                .one_column_hits(query, &one, k, rank_scope.as_ref(), scope)
+                .await?
+            {
+                return Ok(answer);
             }
-            work.rounds = 1;
-            work.pair_hits = hits.len();
-            return Ok((hits, work));
         }
         let total = usize::try_from(self.manifest().n_docs_total()).unwrap_or(usize::MAX);
         let n_pairs = query.pairs.len();
@@ -617,9 +614,7 @@ impl SupertableReader {
     /// for every clause, at one weight, and the clauses are plain terms
     /// (no `+`, `-` or phrase) none of which two clauses share: a row's
     /// score is then the sum of its clauses' scores on that column, which is
-    /// the column's BM25 of every term at once (up to the rounding of an
-    /// `f32` sum taken term by term rather than clause by clause, a few units
-    /// in the last place). A clause that may match on no
+    /// the column's BM25 of every term at once. A clause that may match on no
     /// column adds nothing to any row under `Or` and is left out; under `And`
     /// the full search answers it. A column may match when the term prune
     /// keeps a superfile for it ([`SupertableReader::may_match`]).
@@ -633,15 +628,20 @@ impl SupertableReader {
         }))
         .await?;
         let mut kept: Vec<&Pair> = Vec::with_capacity(query.texts.len());
+        let mut kept_pairs = Vec::with_capacity(query.texts.len());
         for clause in 0..query.texts.len() {
             let mut matching = query
                 .pairs
                 .iter()
+                .enumerate()
                 .zip(&may_match)
-                .filter(|(pair, may)| pair.clause == clause && **may)
+                .filter(|((_, pair), may)| pair.clause == clause && **may)
                 .map(|(pair, _)| pair);
             match (matching.next(), matching.next()) {
-                (Some(pair), None) => kept.push(pair),
+                (Some((p, pair)), None) => {
+                    kept.push(pair);
+                    kept_pairs.push(p);
+                }
                 (None, _) if query.mode == BoolMode::Or => {}
                 _ => return Ok(None),
             }
@@ -686,7 +686,120 @@ impl SupertableReader {
             column: first.column.clone(),
             text,
             weight: first.weight,
+            pairs: kept_pairs,
         }))
+    }
+
+    /// The `k` best rows of `query`, which `one` searches as one column,
+    /// within `rank_scope` (`scope` as the search scopes it), with the rows
+    /// the search read. The search finds the candidates: its sum of the
+    /// clauses' terms differs from the per-clause sum the threshold algorithm
+    /// ranks by only in the rounding ([`ONE_COLUMN_SUM_TOLERANCE`]), so every
+    /// row of the exact top `k`, ties at the `k`-th score included, scores
+    /// within twice that of the search's `k`-th. Those rows are scored clause
+    /// by clause as the threshold algorithm scores its candidates, and ranked
+    /// as it ranks them, so the answer is its answer, bit for bit. One clause
+    /// needs none of that: its search is the threshold algorithm's only one.
+    /// `None` when more rows score that close than a fill reads
+    /// ([`fill_ceiling`]): the threshold algorithm, which settles ties without
+    /// reading them all, ranks the query instead.
+    async fn one_column_hits(
+        &self,
+        query: &FieldsQuery,
+        one: &OneColumn,
+        k: usize,
+        rank_scope: Option<&RankScope>,
+        scope: Option<&CandidateScope>,
+    ) -> Result<Option<(Vec<SuperfileHit>, FieldsWork)>, QueryError> {
+        let total = usize::try_from(self.manifest().n_docs_total()).unwrap_or(usize::MAX);
+        let ceiling = fill_ceiling(self, k);
+        let id_mins =
+            |entries: &HashMap<SuperfileUri, Arc<SuperfileEntry>>| -> HashMap<SuperfileUri, i128> {
+                entries
+                    .iter()
+                    .map(|(uri, entry)| (*uri, entry.id_min))
+                    .collect()
+            };
+        if one.pairs.len() == 1 {
+            let mut hits = self
+                .bm25_search_scoped_async(&one.column, &one.text, k, query.opts(), rank_scope)
+                .await?;
+            for hit in &mut hits {
+                hit.score *= one.weight;
+            }
+            let work = FieldsWork {
+                rounds: 1,
+                pair_hits: hits.len(),
+                scored: 0,
+            };
+            let entries = self.scope_entries(scope).await?;
+            let hits = select_top_k_stable(self, vec![hits], k, &id_mins(&entries)).await?;
+            return Ok(Some((hits, work)));
+        }
+        let mut want = k;
+        let hits = loop {
+            let hits = self
+                .bm25_search_scoped_async(&one.column, &one.text, want, query.opts(), rank_scope)
+                .await?;
+            let floor = one_column_floor(&hits, k, one.weight);
+            let lowest = hits
+                .iter()
+                .map(|hit| hit.score * one.weight)
+                .min_by(f32::total_cmp);
+            // A row the search did not return may still score above the floor.
+            let more = hits.len() == want
+                && want < total
+                && floor.is_some_and(|floor| lowest.is_some_and(|lowest| lowest >= floor));
+            if !more {
+                break hits;
+            }
+            if want >= ceiling {
+                return Ok(None);
+            }
+            want = want
+                .saturating_mul(OVER_FETCH_GROWTH)
+                .min(total)
+                .min(ceiling);
+        };
+        let read = hits.len();
+        let floor = one_column_floor(&hits, k, one.weight).unwrap_or(f32::NEG_INFINITY);
+        let n_pairs = query.pairs.len();
+        let mut candidates: HashMap<RowKey, Candidate> = hits
+            .into_iter()
+            .filter(|hit| hit.score * one.weight >= floor)
+            .map(|hit| {
+                // A pair the term prune ruled out matches no row; the others are scored below.
+                let scores = (0..n_pairs)
+                    .map(|p| match one.pairs.contains(&p) {
+                        true => PairScore::Unknown,
+                        false => PairScore::Miss,
+                    })
+                    .collect();
+                ((hit.superfile, hit.local_doc_id), Candidate { hit, scores })
+            })
+            .collect();
+        let entries = self.scope_entries(scope).await?;
+        let exhausted: Vec<bool> = (0..n_pairs).map(|p| !one.pairs.contains(&p)).collect();
+        let scored = self
+            .score_unknown(
+                query,
+                &exhausted,
+                &mut candidates,
+                &entries,
+                self.searches_at_once(entries.len()),
+            )
+            .await?;
+        let work = FieldsWork {
+            rounds: 1,
+            pair_hits: read,
+            scored,
+        };
+        let ranked: Vec<SuperfileHit> = candidates
+            .values()
+            .filter_map(|candidate| combined(query, query.texts.len(), candidate))
+            .collect();
+        let hits = select_top_k_stable(self, vec![ranked], k, &id_mins(&entries)).await?;
+        Ok(Some((hits, work)))
     }
 
     /// Every superfile `scope` admits (the whole table's under `None`), by
@@ -824,6 +937,28 @@ struct OneColumn {
     text: String,
     /// The column's weight.
     weight: f32,
+    /// The pairs the clauses that may match search, indices into the query's.
+    pairs: Vec<usize>,
+}
+
+/// How far, relative to the score, one search's sum of a row's term scores
+/// may land from the threshold algorithm's sum of its clause scores: the two
+/// add the same `f32` term scores in another order, a few units in the last
+/// place apart, far inside this.
+const ONE_COLUMN_SUM_TOLERANCE: f32 = 1e-5;
+
+/// The lowest score, weighted, a row of the exact top `k` can have in a
+/// one-column search that returned `hits`: the `k`-th best less twice
+/// [`ONE_COLUMN_SUM_TOLERANCE`]. `None` when fewer than `k` came back, so
+/// every row is in.
+fn one_column_floor(hits: &[SuperfileHit], k: usize, weight: f32) -> Option<f32> {
+    if hits.len() < k {
+        return None;
+    }
+    let mut scores: Vec<f32> = hits.iter().map(|hit| hit.score * weight).collect();
+    scores.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
+    let kth = scores[k - 1];
+    Some(kth - 2.0 * ONE_COLUMN_SUM_TOLERANCE * kth.abs())
 }
 
 /// `text`'s terms as `tokenizer` reads them under `mode`, when every one is a
@@ -1398,18 +1533,13 @@ pub(crate) mod tests {
     }
 
     /// Clauses whose terms only one column holds rank as one search of that
-    /// column: the brute-force rows and order, in one round that scores no
-    /// candidate. The scores are the brute force's up to the rounding of the
-    /// sum, which one search adds up term by term rather than clause by
-    /// clause. A must, a phrase, or a term two clauses share keeps the
+    /// column: the brute-force rows, order and scores, bit for bit, in one
+    /// round. A must, a phrase, or a term two clauses share keeps the
     /// threshold algorithm, which ranks the same.
     #[test]
     fn clauses_only_one_column_holds_rank_as_one_search() {
         /// One `k`, a few, and one past the match count.
         const KS: [usize; 3] = [1, 10, 500];
-        /// How far apart, relative to the score, an `f32` sum taken in
-        /// another order may land: a few units in the last place.
-        const SUM_ORDER_TOLERANCE: f32 = 1e-6;
         let st = multi_file_corpus();
         let folded = [
             FieldClause::new("storage", ["body", "tags"]),
@@ -1421,29 +1551,12 @@ pub(crate) mod tests {
                 let opts = base.with_mode(mode);
                 for k in KS {
                     let (got, work) = fields_counted(&st, &folded, k, &opts);
-                    let want = oracle(&st, &folded, k, &opts, None);
-                    let every: HashMap<Id, f32> = oracle(&st, &folded, usize::MAX, &opts, None)
-                        .into_iter()
-                        .collect();
-                    let close =
-                        |a: f32, b: f32| (a - b).abs() <= SUM_ORDER_TOLERANCE * b.abs().max(1.0);
-                    // A top k of the brute force's scores: as many rows, each
-                    // the brute force's score for that row and the score at
-                    // that rank. Rows whose scores differ by less than the
-                    // rounding may trade places.
-                    assert_eq!(got.len(), want.len(), "{mode:?} {opts:?} k {k}");
-                    for ((id, g), (_, w)) in got.iter().zip(&want) {
-                        let row = every.get(id).copied();
-                        assert!(
-                            row.is_some_and(|r| close(*g, r)) && close(*g, *w),
-                            "{mode:?} {opts:?} k {k}: {id} scored {g}, brute force {row:?}, rank's {w}"
-                        );
-                    }
                     assert_eq!(
-                        (work.rounds, work.scored),
-                        (1, 0),
-                        "{mode:?} k {k}: {work:?}"
+                        got,
+                        oracle(&st, &folded, k, &opts, None),
+                        "{mode:?} {opts:?} k {k}"
                     );
+                    assert_eq!(work.rounds, 1, "{mode:?} k {k}: {work:?}");
                 }
             }
         }
